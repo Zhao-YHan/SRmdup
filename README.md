@@ -1,6 +1,6 @@
 # SRmdup
 ## Overview
-SRmdup (Symmetric removal of duplicate reads) is a read-level duplicate filtering method for Single-strand low-coverage ancient human DNA.
+SRmdup (Symmetric removal of duplicate reads) is a read-level duplicate filtering method for unpaired low-coverage ancient human DNA.
 
 This repository contains scripts for:
 1. read-level duplicate filtering of BAM files,
@@ -8,7 +8,7 @@ This repository contains scripts for:
 3. drawing a figure visualizing the filtering statistics.
 
 SRmdup performs read-level duplicate filtering using corrected outer boundaries.  
-The current implementation removes duplicates in four categories: same start and same end, same start, same end, and start and end within 1 bp.  
+The current implementation removes duplicates in three categories: same start and same end, same start or same end.  
 
 ## Environment
 SRmdup requires the following environment:
