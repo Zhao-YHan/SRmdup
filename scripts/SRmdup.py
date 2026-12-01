@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-SRmdup: read-level duplicate filtering for single-end low-coverage ancient human DNA.
+SRmdup: read-level duplicate filtering for unpaired low-coverage ancient human DNA.
 
 This script performs read-level duplicate filtering on BAM files using
 softclip-corrected outer boundaries. Terminal softclips at both ends
 are considered when defining outer coordinates.
 
-The current implementation removes duplicates in four categories:
+The current implementation removes duplicates in three categories:
   1. same start and same end
   2. same start
   3. same end
-  4. start and end within 1 bp
 
 Winner selection is currently based on qsum, with real_len used as a
 secondary tie-breaker.
@@ -36,6 +35,7 @@ import tempfile
 import heapq
 import struct
 import zlib
+import hashlib
 from collections import defaultdict
 from typing import Tuple, List, Callable, Optional
 import pysam
@@ -44,7 +44,7 @@ import pysam
 # ----------------------------- Basic metrics -----------------------------
 
 def flag01(a: pysam.AlignedSegment) -> int:
-    return 16 if a.is_reverse else 0
+    return int(a.flag)  
 
 
 def qsum(a: pysam.AlignedSegment) -> int:
@@ -53,11 +53,10 @@ def qsum(a: pysam.AlignedSegment) -> int:
 
 
 def real_len(a: pysam.AlignedSegment) -> int:
-    return a.query_length  # includes soft clips
+    return a.query_length  
 
 
 def score_tuple(qsum_v: int, rlen_v: int) -> Tuple[int, int]:
-    # higher is better
     return (qsum_v, rlen_v)
 
 
@@ -95,12 +94,6 @@ def terminal_softclips(read: pysam.AlignedSegment) -> Tuple[int, int]:
 
 
 def outer_coords_1based(read: pysam.AlignedSegment):
-    """
-    Softclip-corrected outer boundaries using BOTH termini.
-
-    start = (reference_start + 1) - left_terminal_softclip
-    end   = reference_end + right_terminal_softclip
-    """
     if read.is_unmapped:
         return None
 
@@ -131,26 +124,26 @@ def key64_from_fields(qname: str, flag: int, tid: int, s: int, e_plus1: int, cig
     return (h << 32) | (h2 & 0xffffffff)
 
 
-# Row = (qname, tid, flag, s, e, qsum, rlen, mapq, cigar)
-Row = Tuple[str, int, int, int, int, int, int, int, str]
+
+Row = Tuple[str, int, int, int, int, int, int, int, str, int]
 
 
 def key64_from_row(row: Row) -> int:
-    qname, tid, flag, s, e, qsum_v, rlen_v, mapq, cigar = row
+    qname, tid, flag, s, e, qsum_v, rlen_v, mapq, cigar, record_id = row
     return key64_from_fields(qname, flag, tid, s, e + 1, cigar or "*")
 
 
 # -------------------------- External sort helpers ------------------------
 
 def parse_line(line: str) -> Row:
-    qname, tid, flag, s, e, qsum_v, rlen_v, mapq, cigar = line.rstrip("\n").split("\t")
-    return (qname, int(tid), int(flag), int(s), int(e), int(qsum_v), int(rlen_v), int(mapq), cigar)
+    qname, tid, flag, s, e, qsum_v, rlen_v, mapq, cigar, record_id = line.rstrip("\n").split("\t")
+    return (qname, int(tid), int(flag), int(s), int(e), int(qsum_v), int(rlen_v), int(mapq), cigar, int(record_id))
 
 
 def row_to_line(r: Row) -> str:
     return "\t".join((
         r[0], str(r[1]), str(r[2]), str(r[3]), str(r[4]),
-        str(r[5]), str(r[6]), str(r[7]), r[8]
+        str(r[5]), str(r[6]), str(r[7]), r[8], str(r[9])
     )) + "\n"
 
 
@@ -165,7 +158,6 @@ def chunk_sort_write(lines: List[str], keyfn: Callable[[Row], Tuple], tmpdir: st
 
 def ext_sort(inp_path: str, keyfn: Callable[[Row], Tuple], tmpdir: str,
              chunk_lines: int = 1_000_000, progress_every: int = 2_000_000) -> str:
-    """External sort a TSV file of Row records by keyfn. Returns path to merged file."""
     chunk_files: List[str] = []
     total = 0
 
@@ -255,6 +247,98 @@ def best_of(rows: List[Row]) -> Row:
     return b
 
 
+def dedup_connected(inp_path: str, tmpdir: str, progress_every: int,
+                    del_detail_writer, delkey_writer, stats_flag: dict, family_fh,
+                    rname: str):
+    parents = {}
+
+    def root(record_id):
+        while parents[record_id] >= 0:
+            parent = parents[record_id]
+            if parents[parent] >= 0:
+                parents[record_id] = parents[parent]
+            record_id = parent
+        return record_id
+
+
+    both_count = 0
+    union_counts = {3: 0, 4: 0}
+    for boundary_idx in (3, 4): 
+        sorted_path = ext_sort(inp_path, keyfn=lambda row: (row[boundary_idx],),
+                               tmpdir=tmpdir, progress_every=progress_every)
+        try:
+            with open(sorted_path, encoding="utf-8") as source:
+                last_boundary = None
+                for line in source:
+                    row = parse_line(line)
+                    boundary, record_id = row[boundary_idx], row[9]
+                    if boundary != last_boundary:
+                        last_boundary, anchor_id = boundary, record_id
+                        if boundary_idx == 3:
+                            seen_right = {row[4]}
+                        continue
+                    if boundary_idx == 3:
+                        if row[4] in seen_right:
+                            both_count += 1
+                        else:
+                            seen_right.add(row[4])
+                    parents.setdefault(anchor_id, -1)
+                    parents.setdefault(record_id, -1)
+                    a, b = root(anchor_id), root(record_id)
+                    if a != b:
+                        union_counts[boundary_idx] += 1
+                        if parents[a] > parents[b]:
+                            a, b = b, a
+                        parents[a] += parents[b]
+                        parents[b] = a
+        finally:
+            os.unlink(sorted_path)
+
+    left_only = union_counts[3] - both_count
+    right_only = union_counts[4]
+    if left_only < 0:
+        raise RuntimeError("Identical-pair merge count exceeds left merges")
+    stats_flag["both_equal"] += both_count
+    stats_flag["start_equal"] += left_only
+    stats_flag["end_equal"] += right_only
+
+    winners = {}
+    with open(inp_path, encoding="utf-8") as source:
+        for line in source:
+            row = parse_line(line)
+            record_id = row[9]
+            if record_id not in parents:
+                stats_flag["isolated_kept"] += 1
+                continue
+            family = root(record_id)
+            score = (*score_tuple(row[5], row[6]), -record_id)
+            if family not in winners or score > winners[family]:
+                winners[family] = score
+
+    stats_flag["multi_read_families"] += len(winners)
+    if not winners:
+        return
+
+    with open(inp_path, encoding="utf-8") as source:
+        for line in source:
+            row = parse_line(line)
+            record_id = row[9]
+            if record_id not in parents:
+                continue
+            family = root(record_id)
+            winner_id = -winners[family][2]
+            kept = record_id == winner_id
+            if not kept:
+                del_detail_writer(row, "connected_component")
+                delkey_writer(row)
+                stats_flag["connected_component"] += 1
+            if family_fh:
+                family_fh.write("\t".join(map(str, (
+                    rname, row[2], winner_id, -parents[family], record_id, row[0],
+                    row[3], row[4], row[5], row[6], "kept" if kept else "deleted",
+                ))) + "\n")
+
+
 def stepA_both_equal(inp_path: str, tmpdir: str, del_writer, delkey_writer, stats_flag: dict,
                      progress_every: int) -> str:
     print("  Step A: both_equal (same (s,e)) ...")
@@ -316,8 +400,38 @@ def stepA_both_equal(inp_path: str, tmpdir: str, del_writer, delkey_writer, stat
     return out_path
 
 
+# ----- axis-k extension: original Step B/C group logic, bounded winners -----
+
+def _emit_axis_k_group(group_rows: List[Row], other_idx: int, k: int,
+                       global_best_hash: Optional[int], out, del_writer,
+                       delkey_writer, stats_flag: dict, category: str) -> None:
+    pending = list(group_rows)
+    while pending:
+        winner = None
+        if global_best_hash is not None:
+            for rr in pending:
+                if key64_from_row(rr) == global_best_hash:
+                    winner = rr
+                    break
+        if winner is None:
+            winner = best_of(pending)
+
+        unassigned = []
+        for rr in pending:
+            if rr is winner:
+                continue
+            if abs(rr[other_idx] - winner[other_idx]) <= k:
+                del_writer(rr)
+                delkey_writer(rr)
+                stats_flag[category] += 1
+            else:
+                unassigned.append(rr)
+        out.write(row_to_line(winner))
+        pending = unassigned
+
+
 def stepB_start_equal(inp_path: str, tmpdir: str, del_writer, delkey_writer, stats_flag: dict,
-                      global_best_hash: Optional[int], progress_every: int) -> str:
+                      global_best_hash: Optional[int], progress_every: int, max_offset: int) -> str:
     print("  Step B: start_equal (same s) ...")
     sorted_path = ext_sort(inp_path, keyfn=lambda r: (r[3], r[4]), tmpdir=tmpdir, progress_every=progress_every)
     out_path = tempfile.NamedTemporaryFile("w+", delete=False, dir=tmpdir, prefix="afterB_", suffix=".tsv").name
@@ -338,21 +452,7 @@ def stepB_start_equal(inp_path: str, tmpdir: str, del_writer, delkey_writer, sta
                 elif k == last_key:
                     group_rows.append(r)
                 else:
-                    winner = None
-                    if global_best_hash is not None:
-                        for rr in group_rows:
-                            if key64_from_row(rr) == global_best_hash:
-                                winner = rr
-                                break
-                    if winner is None:
-                        winner = best_of(group_rows)
-
-                    for rr in group_rows:
-                        if rr is not winner:
-                            del_writer(rr)
-                            delkey_writer(rr)
-                            stats_flag["start_equal"] += 1
-                    out.write(row_to_line(winner))
+                    _emit_axis_k_group(group_rows, 4, max_offset, global_best_hash, out, del_writer, delkey_writer, stats_flag, "start_equal")
 
                     group_rows = [r]
                     last_key = k
@@ -362,21 +462,7 @@ def stepB_start_equal(inp_path: str, tmpdir: str, del_writer, delkey_writer, sta
                     print(f"\r    processed {processed} rows...", end="", flush=True)
 
             if group_rows:
-                winner = None
-                if global_best_hash is not None:
-                    for rr in group_rows:
-                        if key64_from_row(rr) == global_best_hash:
-                            winner = rr
-                            break
-                if winner is None:
-                    winner = best_of(group_rows)
-
-                for rr in group_rows:
-                    if rr is not winner:
-                        del_writer(rr)
-                        delkey_writer(rr)
-                        stats_flag["start_equal"] += 1
-                out.write(row_to_line(winner))
+                _emit_axis_k_group(group_rows, 4, max_offset, global_best_hash, out, del_writer, delkey_writer, stats_flag, "start_equal")
     finally:
         try:
             os.unlink(sorted_path)
@@ -388,7 +474,7 @@ def stepB_start_equal(inp_path: str, tmpdir: str, del_writer, delkey_writer, sta
 
 
 def stepC_end_equal(inp_path: str, tmpdir: str, del_writer, delkey_writer, stats_flag: dict,
-                    global_best_hash: Optional[int], progress_every: int) -> str:
+                    global_best_hash: Optional[int], progress_every: int, max_offset: int) -> str:
     print("  Step C: end_equal (same e) ...")
     sorted_path = ext_sort(inp_path, keyfn=lambda r: (r[4], r[3]), tmpdir=tmpdir, progress_every=progress_every)
     out_path = tempfile.NamedTemporaryFile("w+", delete=False, dir=tmpdir, prefix="afterC_", suffix=".tsv").name
@@ -409,21 +495,7 @@ def stepC_end_equal(inp_path: str, tmpdir: str, del_writer, delkey_writer, stats
                 elif k == last_key:
                     group_rows.append(r)
                 else:
-                    winner = None
-                    if global_best_hash is not None:
-                        for rr in group_rows:
-                            if key64_from_row(rr) == global_best_hash:
-                                winner = rr
-                                break
-                    if winner is None:
-                        winner = best_of(group_rows)
-
-                    for rr in group_rows:
-                        if rr is not winner:
-                            del_writer(rr)
-                            delkey_writer(rr)
-                            stats_flag["end_equal"] += 1
-                    out.write(row_to_line(winner))
+                    _emit_axis_k_group(group_rows, 3, max_offset, global_best_hash, out, del_writer, delkey_writer, stats_flag, "end_equal")
 
                     group_rows = [r]
                     last_key = k
@@ -433,21 +505,7 @@ def stepC_end_equal(inp_path: str, tmpdir: str, del_writer, delkey_writer, stats
                     print(f"\r    processed {processed} rows...", end="", flush=True)
 
             if group_rows:
-                winner = None
-                if global_best_hash is not None:
-                    for rr in group_rows:
-                        if key64_from_row(rr) == global_best_hash:
-                            winner = rr
-                            break
-                if winner is None:
-                    winner = best_of(group_rows)
-
-                for rr in group_rows:
-                    if rr is not winner:
-                        del_writer(rr)
-                        delkey_writer(rr)
-                        stats_flag["end_equal"] += 1
-                out.write(row_to_line(winner))
+                _emit_axis_k_group(group_rows, 3, max_offset, global_best_hash, out, del_writer, delkey_writer, stats_flag, "end_equal")
     finally:
         try:
             os.unlink(sorted_path)
@@ -458,103 +516,11 @@ def stepC_end_equal(inp_path: str, tmpdir: str, del_writer, delkey_writer, stats
     return out_path
 
 
-def stepD_diag_neighbors(inp_path: str, tmpdir: str, del_writer, delkey_writer, stats_flag: dict,
-                         global_best_hash: Optional[int], progress_every: int) -> str:
-    print("  Step D: both_±1 ...")
-
-    def _run_pass(in_path: str, keyfn, pass_name: str) -> str:
-        sorted_path = ext_sort(in_path, keyfn=keyfn, tmpdir=tmpdir, progress_every=progress_every)
-        out_path = tempfile.NamedTemporaryFile("w+", delete=False, dir=tmpdir,
-                                               prefix=f"afterD_{pass_name}_", suffix=".tsv").name
-
-        try:
-            with open(sorted_path, "r", encoding="utf-8") as f, open(out_path, "w", encoding="utf-8") as out:
-                current_key = None
-                run: List[Row] = []
-                last_s = None
-                processed = 0
-
-                def flush_run(rrun: List[Row]):
-                    if not rrun:
-                        return
-
-                    winner = None
-                    if global_best_hash is not None:
-                        for rr in rrun:
-                            if key64_from_row(rr) == global_best_hash:
-                                winner = rr
-                                break
-                    if winner is None:
-                        winner = best_of(rrun)
-
-                    for rr in rrun:
-                        if rr is not winner:
-                            del_writer(rr)
-                            delkey_writer(rr)
-                            stats_flag["both_±1"] += 1
-                    out.write(row_to_line(winner))
-
-                for ln in f:
-                    r = parse_line(ln)
-                    s = r[3]
-                    gkey = keyfn(r)
-                    key0 = gkey[:2]
-
-                    if current_key is None:
-                        current_key = key0
-                        run = [r]
-                        last_s = s
-                    elif key0 != current_key:
-                        flush_run(run)
-                        current_key = key0
-                        run = [r]
-                        last_s = s
-                    else:
-                        if last_s is not None and s == last_s + 1:
-                            run.append(r)
-                            last_s = s
-                        else:
-                            flush_run(run)
-                            run = [r]
-                            last_s = s
-
-                    processed += 1
-                    if processed % progress_every == 0:
-                        print(f"\r    [{pass_name}] processed {processed} rows...", end="", flush=True)
-
-                flush_run(run)
-        finally:
-            try:
-                os.unlink(sorted_path)
-            except OSError:
-                pass
-
-        print(f"\r    [{pass_name}] pass done.                                  ")
-        return out_path
-
-    def keyfn_diag(r: Row):
-        return (r[1], r[3] - r[4], r[3])
-
-    def keyfn_anti(r: Row):
-        return (r[1], r[3] + r[4], r[3])
-
-    out1 = _run_pass(inp_path, keyfn_diag, "diag")
-    out2 = _run_pass(out1, keyfn_anti, "anti")
-
-    try:
-        os.unlink(out1)
-    except OSError:
-        pass
-
-    print("  Step D done.                                  ")
-    return out2
-
-
 # ------------------------------- Main flow -------------------------------
 
 def main():
     ap = argparse.ArgumentParser(description="Low-memory BAM dedup with external sorting and progress output")
-    ap.add_argument("--bam", required=True, help="Input BAM (coordinate-sorted recommended)")
+    ap.add_argument("--bam", required=True, help="Input BAM (only exact FLAG 0/16; coordinate-sorted recommended)")
     ap.add_argument("--out-bam", required=True, help="Output BAM with duplicates removed")
     ap.add_argument("--stats-tsv", required=True, help="Summary stats TSV")
     ap.add_argument("--del-prefix", default=None, help="Write deleted read details to <prefix>.forward.tsv / .reverse.tsv")
@@ -565,7 +531,29 @@ def main():
     ap.add_argument("--progress-every", type=int, default=100000, help="Print progress every N rows")
     ap.add_argument("--accept-unsorted", action="store_true", help="Allow unsorted BAM (still works; slower)")
 
+    ap.add_argument("--k", type=int, help="Maximum other-end offset for B/C in legacy modes")
+    ap.add_argument("--axis-mode", choices=("both", "01", "10", "connected"), default="connected",
+                    help="both: A+B+C; 01: A+B; 10: A+C; connected (default): full shared-boundary components")
+    ap.add_argument("--families-tsv", help="Optional membership TSV for non-singleton connected components")
     args = ap.parse_args()
+    connected = args.axis_mode == "connected"
+    if connected:
+        if args.k is not None:
+            ap.error("--axis-mode connected uses unrestricted shared endpoints; omit --k")
+        paths = [args.bam, args.out_bam, args.stats_tsv, args.keep_tsv, args.families_tsv]
+        if args.del_prefix:
+            paths.extend(f"{args.del_prefix}.{strand}.tsv" for strand in ("forward", "reverse"))
+        paths = [os.path.realpath(path) for path in paths if path]
+        existing_files = {(st.st_dev, st.st_ino) for st in
+                          (os.stat(path) for path in paths if os.path.exists(path))}
+        if len(paths) != len(set(paths)) or len(existing_files) != sum(map(os.path.exists, paths)):
+            ap.error("The input BAM and output paths must refer to distinct files")
+    else:
+        if args.k is None or args.k < 0:
+            ap.error("--k must be supplied and >= 0 for legacy modes")
+        if args.families_tsv:
+            ap.error("--families-tsv requires --axis-mode connected")
+
 
     tmpdir = args.tmp_dir or tempfile.mkdtemp(prefix="dedup_tmp_")
     os.makedirs(tmpdir, exist_ok=True)
@@ -605,6 +593,7 @@ def main():
     bucket_best = defaultdict(lambda: {0: (None, (-1, -1)), 16: (None, (-1, -1))})
 
     pos_counter = 0
+    first_scan_digest = hashlib.sha256()
     with pysam.AlignmentFile(args.bam, "rb", threads=max(1, args.read_threads)) as bam:
         try:
             so = bam.header.to_dict().get("HD", {}).get("SO", None)
@@ -614,7 +603,7 @@ def main():
             print("[WARN] Input BAM not coordinate-sorted (HD:SO:coordinate missing). Consider sorting or pass --accept-unsorted.")
 
         for a in bam:
-            if a.is_unmapped or a.is_secondary or a.is_supplementary:
+            if a.flag not in (0, 16):
                 continue
 
             oc = outer_coords_1based(a)
@@ -630,14 +619,16 @@ def main():
 
             row: Row = (
                 a.query_name, tid, f01, s1, e1,
-                qsum(a), real_len(a), a.mapping_quality, a.cigarstring or "*"
+                qsum(a), real_len(a), a.mapping_quality, a.cigarstring or "*", pos_counter
             )
+            first_scan_digest.update((a.to_string() + "\n").encode("utf-8"))
             buckets[tid][f01].write(row_to_line(row))
 
-            sc = score_tuple(row[5], row[6])
-            best_row, best_sc = bucket_best[tid][f01]
-            if sc > best_sc:
-                bucket_best[tid][f01] = (row, sc)
+            if not connected:
+                sc = score_tuple(row[5], row[6])
+                best_row, best_sc = bucket_best[tid][f01]
+                if sc > best_sc:
+                    bucket_best[tid][f01] = (row, sc)
 
             pos_counter += 1
             if pos_counter % args.progress_every == 0:
@@ -647,6 +638,11 @@ def main():
 
     delkey_paths = {}
     print("[2/3] Deduplicating per contig ...")
+    family_fh = open(args.families_tsv, "w", encoding="utf-8") if args.families_tsv else None
+    if family_fh:
+        family_fh.write("rname\tflag\tfamily_representative_record_id_0based\tfamily_size\t"
+                        "bam_record_id_0based\tqname\tstart_outer_1based\tend_outer_1based\t"
+                        "qual_sum\treal_len\tstatus\n")
 
     for tid, flag_files in buckets.items():
         with pysam.AlignmentFile(args.bam, "rb") as bam_hdr:
@@ -666,8 +662,15 @@ def main():
             def del_detail_writer(row: Row, cat: str):
                 del_writer[f01](row, rname, cat)
 
-            def delkey_writer(row: Row):
-                delkey_fh.write(str(key64_from_row(row)) + "\n")
+            def delkey_writer(row: Row):          
+                delkey_fh.write(str(row[9]) + "\n")
+
+            if connected:
+                if os.path.getsize(raw_path):
+                    dedup_connected(raw_path, tmpdir, args.progress_every, del_detail_writer,
+                                    delkey_writer, stats_flag[f01], family_fh, rname)
+                os.unlink(raw_path)
+                continue
 
             best_row, _ = bucket_best[tid][f01]
             gbest_hash = key64_from_row(best_row) if best_row is not None else None
@@ -684,50 +687,42 @@ def main():
             except OSError:
                 pass
 
-            pathB = stepB_start_equal(
-                pathA, tmpdir,
-                del_writer=lambda rr: del_detail_writer(rr, "start_equal"),
-                delkey_writer=delkey_writer,
-                stats_flag=stats_flag[f01],
-                global_best_hash=gbest_hash,
-                progress_every=args.progress_every
-            )
-            try:
-                os.unlink(pathA)
-            except OSError:
-                pass
+            active_path = pathA
+            if args.axis_mode in ("both", "01"):
+                pathB = stepB_start_equal(
+                    active_path, tmpdir,
+                    del_writer=lambda rr: del_detail_writer(rr, "start_equal"),
+                    delkey_writer=delkey_writer,
+                    stats_flag=stats_flag[f01],
+                    global_best_hash=gbest_hash,
+                    progress_every=args.progress_every,
+                    max_offset=args.k
+                )
+                os.unlink(active_path)
+                active_path = pathB
+            else:
+                print("  Step B skipped by --axis-mode 10")
 
-            pathC = stepC_end_equal(
-                pathB, tmpdir,
-                del_writer=lambda rr: del_detail_writer(rr, "end_equal"),
-                delkey_writer=delkey_writer,
-                stats_flag=stats_flag[f01],
-                global_best_hash=gbest_hash,
-                progress_every=args.progress_every
-            )
-            try:
-                os.unlink(pathB)
-            except OSError:
-                pass
+            if args.axis_mode in ("both", "10"):
+                pathC = stepC_end_equal(
+                    active_path, tmpdir,
+                    del_writer=lambda rr: del_detail_writer(rr, "end_equal"),
+                    delkey_writer=delkey_writer,
+                    stats_flag=stats_flag[f01],
+                    global_best_hash=gbest_hash,
+                    progress_every=args.progress_every,
+                    max_offset=args.k
+                )
+                os.unlink(active_path)
+                active_path = pathC
+            else:
+                print("  Step C skipped by --axis-mode 01")
 
-            pathD = stepD_diag_neighbors(
-                pathC, tmpdir,
-                del_writer=lambda rr: del_detail_writer(rr, "both_±1"),
-                delkey_writer=delkey_writer,
-                stats_flag=stats_flag[f01],
-                global_best_hash=gbest_hash,
-                progress_every=args.progress_every
-            )
-            try:
-                os.unlink(pathC)
-            except OSError:
-                pass
-            try:
-                os.unlink(pathD)
-            except OSError:
-                pass
+            os.unlink(active_path)
 
         delkey_fh.close()
+    if family_fh:
+        family_fh.close()
 
     print("[3/3] Writing kept BAM (streaming, per-contig deletion set) ...")
     keep_fh = open(args.keep_tsv, "w", encoding="utf-8") if args.keep_tsv else None
@@ -738,6 +733,11 @@ def main():
         ]) + "\n")
 
     total_written = 0
+    actual_deleted = 0
+    second_scan_id = 0
+    second_scan_digest = hashlib.sha256()
+    counted_delete_tids = set()
+    unique_delete_ids = 0
 
     with pysam.AlignmentFile(args.bam, "rb", threads=max(1, args.read_threads)) as bam2, \
          pysam.AlignmentFile(args.out_bam, "wb", header=bam2.header, threads=max(1, args.write_threads)) as kept:
@@ -747,6 +747,7 @@ def main():
         delset = set()
 
         def load_delset_for_tid(tid_val: int):
+            nonlocal unique_delete_ids
             delset.clear()
             p = delkey_paths.get(tid_val, None)
             if not p or (not os.path.exists(p)):
@@ -755,12 +756,25 @@ def main():
                 for ln in f:
                     s = ln.strip()
                     if s:
-                        delset.add(int(s))
+                        rid = int(s)
+                        if rid in delset:
+                            raise RuntimeError(f"Duplicate deleted BAM record ID: {rid}")
+                        delset.add(rid)
+            if tid_val not in counted_delete_tids:
+                unique_delete_ids += len(delset)
+                counted_delete_tids.add(tid_val)
 
         align_counter = 0
         for a in bam2:
-            if a.is_unmapped or a.is_secondary or a.is_supplementary:
+            if a.flag not in (0, 16):
                 continue
+
+            oc2 = outer_coords_1based(a)
+            if oc2 is None or oc2[1] < oc2[0]:
+                continue
+            rid = second_scan_id
+            second_scan_id += 1
+            second_scan_digest.update((a.to_string() + "\n").encode("utf-8"))
 
             tid = a.reference_id
             if current_tid is None:
@@ -770,12 +784,8 @@ def main():
                 current_tid = tid
                 load_delset_for_tid(current_tid)
 
-            k = stable_key_outer_1based(a)
-            if k is None:
-                continue
-
-            h = key64_from_fields(k[0], k[1], k[2], k[3], k[4], k[5])
-            if h in delset:
+            if rid in delset:
+                actual_deleted += 1
                 continue
 
             kept.write(a)
@@ -794,13 +804,50 @@ def main():
 
     if keep_fh:
         keep_fh.close()
+    if connected:
+        expected_deleted = sum(st["connected_component"] for st in stats_flag.values())
+        for flag, st in stats_flag.items():
+            if (st["isolated_kept"] + st["multi_read_families"] + st["connected_component"]
+                    != input_counts[flag]):
+                raise RuntimeError(f"Connected-component count mismatch on FLAG {flag}")
+            if st["both_equal"] + st["start_equal"] + st["end_equal"] != st["connected_component"]:
+                raise RuntimeError(f"Category count mismatch on FLAG {flag}")
+    else:
+        expected_deleted = sum(sum(st.values()) for st in stats_flag.values())
+    if second_scan_id != pos_counter or first_scan_digest.digest() != second_scan_digest.digest():
+        raise RuntimeError("Input BAM record order or contents changed between two passes")
+    if actual_deleted != expected_deleted or (total_written + actual_deleted) != pos_counter:
+        raise RuntimeError(
+            f"READ COUNT MISMATCH: input={pos_counter}, actual_deleted={actual_deleted}, "
+            f"stats_deleted={expected_deleted}, written={total_written}")
+    if unique_delete_ids != expected_deleted:
+        raise RuntimeError(
+            f"DELETE ID MISMATCH: unique_ids={unique_delete_ids} expected={expected_deleted}")
+    print(f"[QC PASS] input={pos_counter}, stats_deleted={expected_deleted}, "
+          f"bam_deleted={actual_deleted}, bam_kept={total_written}; records matched across passes")
     print(f"\r  kept BAM writing complete. Total kept: {total_written}                 ")
 
     # Stats
+    if connected:
+        with open(args.stats_tsv, "w", encoding="utf-8") as sf:
+            sf.write("scope\ttotal_input\ttotal_deleted\ttotal_kept\tkept_rate%\t"
+                     "both_equal\tsame_start\tsame_end\n")
+            for scope, flags in (("FORWARD", (0,)), ("REVERSE", (16,)), ("ALL", (0, 16))):
+                n = sum(input_counts[flag] for flag in flags)
+                deleted = sum(stats_flag[flag]["connected_component"] for flag in flags)
+                both_equal = sum(stats_flag[flag]["both_equal"] for flag in flags)
+                same_start = sum(stats_flag[flag]["start_equal" if flag == 0 else "end_equal"] for flag in flags)
+                same_end = sum(stats_flag[flag]["end_equal" if flag == 0 else "start_equal"] for flag in flags)
+                rate = 100 * (n - deleted) / n if n else 0.0
+                sf.write(f"{scope}\t{n}\t{deleted}\t{n-deleted}\t{rate:.6f}\t"
+                         f"{both_equal}\t{same_start}\t{same_end}\n")
+        print("Done.")
+        return
+
     with open(args.stats_tsv, "w", encoding="utf-8") as sf:
         sf.write("\t".join([
             "scope", "total_input", "total_deleted", "total_kept", "kept_rate%",
-            "both_equal", "start_equal", "end_equal", "both_±1"
+            "both_equal", "same_start", "same_end"
         ]) + "\n")
 
         def get_counts(st):
@@ -808,20 +855,19 @@ def main():
                 st.get("both_equal", 0),
                 st.get("start_equal", 0),
                 st.get("end_equal", 0),
-                st.get("both_±1", 0),
             )
 
-        def row(scope, inf, both_equal, start_equal, end_equal, both_pm1):
-            deleted = both_equal + start_equal + end_equal + both_pm1
+        def row(scope, inf, both_equal, start_equal, end_equal):
+            deleted = both_equal + start_equal + end_equal
             keptn = inf - deleted
             kept_rate = (keptn / inf * 100.0) if inf > 0 else 0.0
             return [
                 scope, str(inf), str(deleted), str(keptn), f"{kept_rate:.3f}",
-                str(both_equal), str(start_equal), str(end_equal), str(both_pm1)
+                str(both_equal), str(start_equal), str(end_equal)
             ]
 
-        f_both, f_start, f_end, f_pm1 = get_counts(stats_flag[0])
-        r_both, r_start, r_end, r_pm1 = get_counts(stats_flag[16])
+        f_both, f_start, f_end = get_counts(stats_flag[0])
+        r_both, r_start, r_end = get_counts(stats_flag[16])
 
         rev_disp_start = r_end
         rev_disp_end = r_start
@@ -829,13 +875,12 @@ def main():
         all_both = f_both + r_both
         all_start = f_start + r_end
         all_end = f_end + r_start
-        all_pm1 = f_pm1 + r_pm1
 
         all_counts = input_counts[0] + input_counts[16]
 
-        sf.write("\t".join(row("FORWARD", input_counts[0], f_both, f_start, f_end, f_pm1)) + "\n")
-        sf.write("\t".join(row("REVERSE", input_counts[16], r_both, rev_disp_start, rev_disp_end, r_pm1)) + "\n")
-        sf.write("\t".join(row("ALL", all_counts, all_both, all_start, all_end, all_pm1)) + "\n")
+        sf.write("\t".join(row("FORWARD", input_counts[0], f_both, f_start, f_end)) + "\n")
+        sf.write("\t".join(row("REVERSE", input_counts[16], r_both, rev_disp_start, rev_disp_end)) + "\n")
+        sf.write("\t".join(row("ALL", all_counts, all_both, all_start, all_end)) + "\n")
 
     for p in delkey_paths.values():
         try:

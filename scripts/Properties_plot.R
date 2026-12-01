@@ -1,9 +1,10 @@
 #!/usr/bin/env Rscript
 
 # Properties plotting for a sample
-# Input: qc_dir/{stats.tsv, read_lengths.before.tsv, read_lengths.after.tsv,
-#                read_coverage.before.tsv, read_coverage.after.tsv}
-# Output: {out_prefix}_summary.png, {out_prefix}_summary.eps
+# Input: qc_dir/{stats.tsv, read_lengths.before.tsv,
+#                read_lengths.after.tsv, reads_coverage.before.tsv,
+#                reads_coverage.after.tsv}, produced by SRmdup_pipeline.sh.
+# Output: {out_prefix}_summary.png; optionally {out_prefix}_summary.eps (--eps).
 # Example:
 # Rscript Properties_plot.R --sample_label sample_name --qc_dir input_path --out_dir output_path --out_prefix output_name
 suppressPackageStartupMessages({
@@ -27,14 +28,11 @@ parse_args <- function(x) {
 `%||%` <- function(x, y) if (is.null(x)) y else x
 num_pair <- function(x, d = NULL) if (is.null(x)) d else as.numeric(strsplit(x, ",", fixed = TRUE)[[1]])
 fread2 <- function(...) { x <- fread(..., data.table = TRUE); setDT(x); x }
-pick <- function(dt, cand, label) {
-  z <- intersect(cand, names(dt))
-  if (!length(z)) stop("Missing column in ", label, ": ", paste(cand, collapse = ", "), call. = FALSE)
-  z[1]
-}
-save_plot <- function(p, prefix, w = 12, h = 14) {
+save_plot <- function(p, prefix, w = 12, h = 14, eps = FALSE) {
   ggsave(paste0(prefix, ".png"), p, width = w, height = h, dpi = 300, bg = "white")
-  ggsave(paste0(prefix, ".eps"), p, width = w, height = h, device = grDevices::cairo_ps, fallback_resolution = 600, bg = "white")
+  if (eps) {
+    ggsave(paste0(prefix, ".eps"), p, width = w, height = h, device = grDevices::cairo_ps, fallback_resolution = 600, bg = "white")
+  }
 }
 
 theme_qc <- function(size = 12) {
@@ -48,7 +46,8 @@ theme_qc <- function(size = 12) {
 }
 
 COL_STRAND <- c(forward = "#F8766D", reverse = "#00BFC4")
-COL_CAT <- c(`both equal` = "#F8766D", `start equal` = "#7CAE00", `end equal` = "#00BFC4", `both ±1` = "#C77CFF")
+COL_CAT <- c(`Both equal` = "#F8766D", `Same start` = "#7CAE00",
+             `Same end` = "#00BFC4")
 COL_LEN <- c(total = "#E64B35", kept = "#4DBBD5", deleted = "#00BA38")
 COL_COV <- c(Before = "#AFC6FF", After = "#C96B6B")
 
@@ -90,8 +89,27 @@ read_depth <- function(path, label) {
 
 read_stats <- function() {
   st <- fread2(file.path(qc_dir, "stats.tsv"))
+  required <- c("scope", "total_input", "total_deleted", "total_kept",
+                "both_equal", "same_start", "same_end")
+  if (!all(c(required, "kept_rate%") %in% names(st))) {
+    stop("stats.tsv is missing required columns: ",
+         paste(setdiff(c(required, "kept_rate%"), names(st)), collapse = ", "))
+  }
   st[, scope2 := norm_scope(scope)]
-  st[scope2 %in% c("forward", "reverse", "ALL")]
+  if (nrow(st) != 3L || !setequal(st$scope2, c("forward", "reverse", "ALL")))
+    stop("Expected exactly one forward, reverse and ALL row in stats.tsv")
+  for (nm in required[-1]) {
+    st[, (nm) := as.numeric(get(nm))]
+    v <- st[[nm]]
+    if (any(!is.finite(v) | v < 0 | v != floor(v))) stop("Invalid count: ", nm)
+    if (st[scope2 == "ALL", get(nm)] != sum(st[scope2 != "ALL", get(nm)]))
+      stop("ALL count does not equal sum of strands: ", nm)
+  }
+  if (any(st$total_input != st$total_kept + st$total_deleted) ||
+      any(st$total_deleted != st$both_equal + st$same_start + st$same_end))
+    stop("Inconsistent connected-component statistics")
+  if (st[scope2 == "ALL", total_input] == 0) stop("No eligible input reads")
+  st
 }
 
 plot_qc_ab <- function(st) {
@@ -126,42 +144,32 @@ plot_qc_ab <- function(st) {
     theme_qc(12)
 }
 
-plot_qc_cat <- function(st) {
-  pm1 <- pick(st, c("both_±1", "both_+1", "both_pm1", "both_plusminus1", "both_plusminus_1"), "stats.tsv")
-  kr  <- intersect(c("kept_rate%", "kept_rate", "retained_rate", "retained_frac"), names(st))
-  all_row <- st[scope2 == "ALL"]
-  subtxt <- if (length(kr)) {
-    x <- all_row[[kr[1]]]
-    xn <- suppressWarnings(as.numeric(x))
-    if (grepl("%$", as.character(x)[1])) sprintf("Total retained (ALL): %s", as.character(x)[1])
-    else if (!is.na(xn) && xn <= 1) sprintf("Total retained (ALL): %.1f%%", 100 * xn)
-    else sprintf("Total retained (ALL): %.1f%%", xn)
-  } else {
-    sprintf("Total retained (ALL): %.1f%%", 100 * all_row$total_kept / all_row$total_input)
-  }
+# Read the three category counts directly from the validated Python summary.
+read_categories <- function(st) {
+  result <- melt(st[, .(scope2, both_equal, same_start, same_end)],
+                 id.vars = "scope2", measure.vars = c("both_equal", "same_start", "same_end"),
+                 variable.name = "category", value.name = "n_deleted",
+                 variable.factor = FALSE)
+  setnames(result, "scope2", "scope")
+  result[category == "both_equal", category := "Both equal"]
+  result[category == "same_start", category := "Same start"]
+  result[category == "same_end", category := "Same end"]
+  result[, scope := factor(scope, levels = c("ALL", "forward", "reverse"))]
+  result[, category := factor(category, levels = names(COL_CAT))]
+  setorder(result, scope, category)
+  result
+}
 
-  m <- melt(
-    st,
-    id.vars = c("scope2", "total_input", "total_deleted", "total_kept"),
-    measure.vars = c("both_equal", "start_equal", "end_equal", pm1),
-    variable.name = "category",
-    value.name = "n_deleted"
-  )
-  m[category == "both_equal", category := "both equal"]
-  m[category == "start_equal", category := "start equal"]
-  m[category == "end_equal",   category := "end equal"]
-  m[category == pm1,            category := "both ±1"]
-  m[, category := factor(category, levels = c("both equal", "start equal", "end equal", "both ±1"))]
-
-  ggplot(m[n_deleted > 0], aes(scope2, n_deleted, fill = category)) +
+plot_qc_cat <- function(st, counts) {
+  a <- st[scope2 == "ALL"]
+  # Restore the original log10 category display; omit zero counts.
+  ggplot(counts[n_deleted > 0], aes(scope, n_deleted, fill = category)) +
     geom_col(width = 0.78) +
-    scale_fill_manual(values = COL_CAT) +
+    scale_fill_manual(values = COL_CAT, drop = FALSE) +
     scale_y_log10(labels = comma) +
-    labs(
-      title = paste0(sample_label, " — Duplicate categories"),
-      subtitle = subtxt,
-      x = NULL, y = "Deleted reads (log scale)", fill = "Category"
-    ) +
+    labs(title = paste0(sample_label, " — Duplicate categories"),
+         subtitle = sprintf("Total retained (ALL): %.1f%%", 100 * a$total_kept / a$total_input),
+         x = NULL, y = "Deleted reads (log scale)", fill = "Category") +
     theme_qc(12)
 }
 
@@ -254,19 +262,21 @@ plot_cov <- function() {
     theme_qc(11) +
     theme(legend.position = "bottom")
 
+  if (uniqueN(dt$chr) > 1L) p <- p + facet_wrap(~ chr, scales = "free_x")
   if (!is.null(coverage_xlim)) p <- p + coord_cartesian(xlim = coverage_xlim)
   p
 }
 
 st <- read_stats()
+category_counts <- read_categories(st)
 summary_plot <- wrap_plots(
   list(
-    (plot_qc_ab(st) | plot_qc_cat(st)) + plot_layout(widths = c(1.05, 1.0)),
+    (plot_qc_ab(st) | plot_qc_cat(st, category_counts)) + plot_layout(widths = c(1.05, 1.0)),
     plot_fraglen(),
     plot_cov()
   ),
   ncol = 1
 )
 
-save_plot(summary_plot, file.path(out_dir, paste0(out_prefix, "_summary")))
+save_plot(summary_plot, file.path(out_dir, paste0(out_prefix, "_summary")), eps = isTRUE(cli$eps))
 cat("Done. Output directory:\n", out_dir, "\n", sep = "")

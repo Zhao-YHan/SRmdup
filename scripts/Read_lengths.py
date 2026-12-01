@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+# Only exact SAM FLAG 0 and 16 are included. Length definitions unchanged.
 import sys
 import pysam
 
@@ -62,7 +63,7 @@ def main():
         out.write("qname\tchr\tboundary_len\treal_len\tcigar\n")
 
         for a in bam:
-            if a.is_unmapped or a.is_secondary or a.is_supplementary:
+            if a.flag not in (0, 16):
                 continue
 
             f_len = frag_len(a)
